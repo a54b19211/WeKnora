@@ -163,17 +163,24 @@ func trailingHeadingStart(content string) int {
 		code, _ := fence.consume(line)
 		inFence[i] = code
 	}
-	start, sawHeading := len(lines), false
+	start, sawHeading, sawLead := len(lines), false, false
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := lines[i]
 		if strings.TrimSpace(line) == "" {
 			start = i
 			continue
 		}
-		if inFence[i] || !MarkdownHeadingPattern.MatchString(line) {
-			break
+		if !inFence[i] && MarkdownHeadingPattern.MatchString(line) {
+			start, sawHeading = i, true
+			continue
 		}
-		start, sawHeading = i, true
+		// One short lead-in line right after the heading ("The measures
+		// are as follows:") belongs to the list that opens the next chunk.
+		if !inFence[i] && !sawHeading && !sawLead && isLeadIn(line) {
+			start, sawLead = i, true
+			continue
+		}
+		break
 	}
 	if !sawHeading {
 		return -1
@@ -192,13 +199,24 @@ func trailingHeadingStart(content string) int {
 	return offset
 }
 
+// maxLeadInRunes bounds the lead-in line carried along with a heading.
+const maxLeadInRunes = 80
+
+// isLeadIn reports whether line is a short sentence introducing what follows,
+// i.e. it ends with a colon.
+func isLeadIn(line string) bool {
+	t := strings.TrimSpace(line)
+	return utf8.RuneCountInString(t) <= maxLeadInRunes &&
+		(strings.HasSuffix(t, "：") || strings.HasSuffix(t, ":"))
+}
+
 // coalesceTinyChunks merges adjacent small chunks under their shared heading
 // context so that documents whose primary sections are mostly short (FAQs,
 // install logs, change-lists) don't trip the validator's "too many tiny
-// chunks" rule and fall through all the way to legacy. The merged breadcrumb
-// is the line-prefix shared by both inputs; the original sub-headings remain
-// visible because heading_splitter includes the heading line in each
-// section's Content.
+// chunks" rule and fall through all the way to legacy. Only chunks that share
+// a heading prefix are merged; the merged breadcrumb is that of the first
+// chunk, and the later sub-headings remain visible because heading_splitter
+// includes the heading line in each section's Content.
 //
 // Safety:
 //   - We only merge when cur.End == next.Start. That preserves the
@@ -231,8 +249,11 @@ func coalesceTinyChunks(in []Chunk, chunkSize int) []Chunk {
 		// its own chunk as soon as the previous chunk reached the merge target.
 		small := curLen < target || nextLen < target/4
 		if sharedHeader != "" && cur.End == next.Start && small && curLen+nextLen <= chunkSize {
+			// The breadcrumb stays the one in effect where the merged chunk
+			// starts (the same rule as for sub-chunks of a large section);
+			// later section headings are part of Content. The shared prefix
+			// alone would drop the path of the chunk's opening text.
 			cur.Content += next.Content
-			cur.ContextHeader = sharedHeader
 			cur.End = next.End
 			curLen += nextLen
 			continue

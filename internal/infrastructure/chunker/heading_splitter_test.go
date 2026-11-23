@@ -433,3 +433,63 @@ func TestCarryTrailingHeadings_LeavesChunksAlone(t *testing.T) {
 		}
 	}
 }
+
+// TestCoalesceTinyChunks_KeepsOpeningBreadcrumb: a merged chunk keeps the
+// breadcrumb of its opening text instead of the shared prefix, which would
+// drop the path of the first section.
+func TestCoalesceTinyChunks_KeepsOpeningBreadcrumb(t *testing.T) {
+	a, b := "### Chapter 4\n\nArticle 14.\n", "## Annex 1\n\nTable.\n"
+	in := []Chunk{
+		{Content: a, ContextHeader: "# Doc\n## Rules\n### Chapter 4", Start: 0, End: len([]rune(a))},
+		{Content: b, ContextHeader: "# Doc\n## Annex 1", Start: len([]rune(a)), End: len([]rune(a + b))},
+	}
+	got := coalesceTinyChunks(in, 1000)
+	if len(got) != 1 {
+		t.Fatalf("expected one merged chunk, got %d", len(got))
+	}
+	if got[0].ContextHeader != "# Doc\n## Rules\n### Chapter 4" {
+		t.Fatalf("merged chunk should keep the opening breadcrumb, got %q", got[0].ContextHeader)
+	}
+}
+
+// TestCarryTrailingHeadings_LeadIn: a heading followed by a short lead-in
+// line ending with a colon moves together with it to the list it introduces.
+func TestCarryTrailingHeadings_LeadIn(t *testing.T) {
+	first := "Body paragraph.\n\n##### 6.2.3 Measures\n\nThe departments take these measures:\n\n"
+	second := "(1) Treat the patients."
+	chunks := []Chunk{
+		{Content: first, Start: 0, End: len([]rune(first))},
+		{Content: second, Start: len([]rune(first)), End: len([]rune(first)) + len([]rune(second))},
+	}
+	got := carryTrailingHeadings(chunks, 1000)
+	if got[0].Content != "Body paragraph.\n\n" {
+		t.Fatalf("heading and lead-in should leave the first chunk, got %q", got[0].Content)
+	}
+	if !strings.HasPrefix(got[1].Content, "##### 6.2.3 Measures\n\nThe departments take these measures:\n\n(1)") {
+		t.Fatalf("heading and lead-in should open the second chunk, got %q", got[1].Content)
+	}
+	if got[0].End != got[1].Start {
+		t.Fatalf("positions must stay contiguous: %+v", got)
+	}
+}
+
+// TestCarryTrailingHeadings_LeadInNeedsHeading: a colon line that does not
+// follow a heading, or a long one, stays where it is.
+func TestCarryTrailingHeadings_LeadInNeedsHeading(t *testing.T) {
+	long := strings.Repeat("x", maxLeadInRunes+1) + ":\n"
+	cases := map[string]string{
+		"no heading": "Body paragraph.\n\nThe measures are:\n",
+		"too long":   "Body.\n\n## H\n\n" + long,
+	}
+	for name, first := range cases {
+		chunks := []Chunk{
+			{Content: first, Start: 0, End: len([]rune(first))},
+			{Content: "(1) item", Start: len([]rune(first)), End: len([]rune(first)) + 8},
+		}
+		before := append([]Chunk(nil), chunks...)
+		got := carryTrailingHeadings(chunks, 1000)
+		if got[0] != before[0] || got[1] != before[1] {
+			t.Errorf("%s: chunks changed: %+v", name, got)
+		}
+	}
+}
