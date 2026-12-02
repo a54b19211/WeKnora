@@ -270,28 +270,52 @@ func (g *pgRepository) KeywordsRetrieve(ctx context.Context,
 		SQL:  "(is_enabled IS NULL OR is_enabled = ?)",
 		Vars: []interface{}{true},
 	})
-	if exclusion := generatedQuestionExclusionClause(params.ExcludeGeneratedQuestionKBIDs); exclusion != nil {
-		conds = append(conds, exclusion)
-	}
 	conds = append(conds, clause.OrderBy{Columns: []clause.OrderByColumn{
 		{Column: clause.Column{Name: "score"}, Desc: true},
 	}})
 
+	// pg_search 0.25 rejects a BM25 query that also carries the substr/length
+	// generated-question predicate ("Unsupported query shape"). Keep that
+	// predicate out of the SQL: over-fetch, then drop generated-question rows
+	// in Go with the same rule (types.IsGeneratedQuestionSource).
+	excludeKBs := make(map[string]struct{}, len(params.ExcludeGeneratedQuestionKBIDs))
+	for _, id := range params.ExcludeGeneratedQuestionKBIDs {
+		excludeKBs[id] = struct{}{}
+	}
+	topK := int(params.TopK)
+	limit := keywordFetchLimit(topK, len(excludeKBs) > 0)
 	var embeddingDBList []pgVectorWithScore
-	err = g.db.WithContext(ctx).Clauses(conds...).
-		Select([]string{
-			scoreFunction + "(id) as score",
-			"id",
-			"content",
-			"source_id",
-			"source_type",
-			"chunk_id",
-			"knowledge_id",
-			"knowledge_base_id",
-			"tag_id",
-		}).
-		Limit(int(params.TopK)).
-		Find(&embeddingDBList).Error
+	for attempt := 1; ; attempt++ {
+		embeddingDBList = nil
+		err = g.db.WithContext(ctx).Clauses(conds...).
+			Select([]string{
+				scoreFunction + "(id) as score",
+				"id",
+				"content",
+				"source_id",
+				"source_type",
+				"chunk_id",
+				"knowledge_id",
+				"knowledge_base_id",
+				"tag_id",
+			}).
+			Limit(limit).
+			Find(&embeddingDBList).Error
+		if err != nil || len(excludeKBs) == 0 {
+			break
+		}
+		fetched := len(embeddingDBList)
+		embeddingDBList = dropGeneratedQuestionRows(embeddingDBList, excludeKBs)
+		// Stop when enough rows survive, the index has nothing more, or the
+		// retry budget is spent.
+		if len(embeddingDBList) >= topK || fetched < limit || attempt >= keywordFetchAttempts {
+			break
+		}
+		limit *= keywordFetchGrowth
+	}
+	if len(excludeKBs) > 0 && topK > 0 && len(embeddingDBList) > topK {
+		embeddingDBList = embeddingDBList[:topK]
+	}
 
 	if err == gorm.ErrRecordNotFound {
 		logger.GetLogger(ctx).Warnf("[Postgres] No records found for keywords query: %s", params.Query)
@@ -790,22 +814,38 @@ func (g *pgRepository) BatchUpdateChunkTagID(ctx context.Context, chunkTagMap ma
 	return nil
 }
 
-func generatedQuestionExclusionClause(kbIDs []string) clause.Expression {
-	if len(kbIDs) == 0 {
-		return nil
+// Keyword over-fetch when generated-question rows are filtered in Go. A chunk
+// has at most 10 generated questions, so the second attempt (x4 of x3) covers
+// the worst case where every hit is a question row.
+const (
+	keywordFetchFactor   = 3
+	keywordFetchMinExtra = 30
+	keywordFetchGrowth   = 4
+	keywordFetchAttempts = 2
+)
+
+// keywordFetchLimit is the first BM25 LIMIT. Without filtering it is TopK, as before.
+func keywordFetchLimit(topK int, filtering bool) int {
+	if !filtering || topK <= 0 {
+		return topK
 	}
-	placeholders := make([]string, len(kbIDs))
-	vars := make([]interface{}, len(kbIDs))
-	for i, id := range kbIDs {
-		placeholders[i] = "?"
-		vars[i] = id
+	limit := topK * keywordFetchFactor
+	if limit < topK+keywordFetchMinExtra {
+		limit = topK + keywordFetchMinExtra
 	}
-	return clause.Expr{
-		SQL: fmt.Sprintf(
-			"NOT (knowledge_base_id IN (%s) AND %s)",
-			strings.Join(placeholders, ", "),
-			types.GeneratedQuestionRowPredicate(""),
-		),
-		Vars: vars,
+	return limit
+}
+
+// dropGeneratedQuestionRows removes generated-question rows of the listed
+// knowledge bases, keeping score order. FAQ bases are never listed by callers.
+func dropGeneratedQuestionRows(rows []pgVectorWithScore, excludeKBs map[string]struct{}) []pgVectorWithScore {
+	kept := rows[:0]
+	for _, row := range rows {
+		if _, ok := excludeKBs[row.KnowledgeBaseID]; ok &&
+			types.IsGeneratedQuestionSource(row.ChunkID, row.SourceID, types.SourceType(row.SourceType)) {
+			continue
+		}
+		kept = append(kept, row)
 	}
+	return kept
 }
