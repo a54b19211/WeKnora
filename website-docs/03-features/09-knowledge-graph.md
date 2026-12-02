@@ -14,9 +14,11 @@
 
 `NEO4J_ENABLE` 是知识图谱的唯一全局开关（`docker-compose.yml` 注释明确：`ENABLE_GRAPH_RAG` 自 v0.1.6 起已被 `NEO4J_ENABLE` 取代，Go 主应用不再读取）。
 
+> 本分支默认不启用图数据库（NEO4J_ENABLE=false），图谱由 Atlas 管。
+
 | 名称 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `NEO4J_ENABLE` | string | 空（关闭） | 置为 `true` 启用图谱；`internal/container/container.go` 的 `initNeo4jClient` 与任务入队 / 检索管线都会检查它 |
+| `NEO4J_ENABLE` | string | `false`（关闭） | 置为 `true` 启用图谱；`internal/container/container.go` 的 `initNeo4jClient` 与任务入队 / 检索管线都会检查它 |
 | `NEO4J_URI` | string | `bolt://neo4j:7687` | Neo4j 连接地址 |
 | `NEO4J_USERNAME` | string | `neo4j` | 用户名 |
 | `NEO4J_PASSWORD` | string | `password` | 密码 |
