@@ -137,5 +137,16 @@ dest="$crate_dir/lib/$lib_dir"
 mkdir -p "$dest"
 cp "$crate_dir/target/$target/release/$lib_name" "$dest/$lib_name"
 
+# lto = "thin" leaves LLVM bitcode sections in the archive. Go 1.26.11+ refuses
+# to link cgo inputs that carry them ("disallowed LTO section .llvmbc"), so drop
+# them from ELF archives; the machine code the linker uses is unchanged.
+case "$target" in
+  *-linux-*)
+    objcopy --remove-section=.llvmbc --remove-section=.llvmcmd \
+      --remove-section='.llvm.lto*' --remove-section='.gnu.lto_*' \
+      --remove-section='.gnu.debuglto_*' "$dest/$lib_name"
+    ;;
+esac
+
 echo "Wrote $dest/$lib_name"
 echo "Build WeKnora with the archive: go build -tags anydoc ./cmd/server"
